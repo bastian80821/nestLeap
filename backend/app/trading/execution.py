@@ -798,7 +798,7 @@ def summary(db: Session) -> dict:
         if run.risk_off:
             lines.append(f"RISK-OFF: S&P 500 below its 200-day average, holding "
                          f"{strategy_config().risk_off_cash_pct:.0%} cash")
-        lines.append(f"Budget ${run.budget_usd or 0:,.0f} · new money drawn {cur} {drawn_for_run(db, run.id):,.0f}"
+        lines.append(f"Budget ${run.budget_usd or 0:,.0f} · new money drawn {cur} {abs(drawn_for_run(db, run.id)):,.0f}"
                      f" of {run.allowance or 0:,.0f}")
         lines += [_order_line(o) for o in orders] or ["No orders this week"]
         if run.status == "awaiting_approval":
