@@ -51,6 +51,8 @@ services:
     ports:
       - "80:80"
       - "443:443"
+    environment:
+      - SITE_ADDRESS=${SITE_ADDRESS:-nestleap.au, www.nestleap.au}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile
       - caddy_data:/data
@@ -58,6 +60,19 @@ services:
     depends_on:
       - frontend
       - backend
+
+  # Cloudflare Tunnel: publishes the site without open router ports. Starts when
+  # CLOUDFLARE_TUNNEL_TOKEN is set in .env (deploy.sh adds the profile). The tunnel's
+  # public hostnames point at http://caddy:80; set SITE_ADDRESS to the http:// form.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      - caddy
 
   # Interactive Brokers gateway (headless, auto-login via IBC). Only starts with
   # `docker compose --profile ibkr up -d`. No ports are published: only the backend
@@ -73,6 +88,10 @@ services:
       - READ_ONLY_API=no
       - TWOFA_TIMEOUT_ACTION=restart
       - AUTO_RESTART_TIME=11:59 PM
+      # IBKR requires a full logout once a week: the Sunday nightly restart can't reuse its
+      # session token and hangs on a dialog. A cold restart (fresh login) every Sunday at this
+      # New York time avoids that. Live accounts get a 2FA push on the phone at this time.
+      - TWS_COLD_RESTART=${IB_COLD_RESTART:-07:05}
       - RELOGIN_AFTER_TWOFA_TIMEOUT=yes
       # If the same username is logged in elsewhere, this session takes over instead of
       # waiting for a click (one session per username at IBKR).

@@ -10,6 +10,7 @@ Broker trading commands (run inside the backend container: docker compose exec b
     python -m app.trading.cli kill on|off --reason "..."
     python -m app.trading.cli adopt-baseline     # once, if the account already held universe stocks
     python -m app.trading.cli check              # verify broker connection (no orders placed)
+    python -m app.trading.cli ping               # exit 0 if the broker API answers (gateway watchdog)
     python -m app.trading.cli deposit 5000       # record money you added to the pool (pool currency)
     python -m app.trading.cli archive paper-sim  # file this mode's records under a label (when switching brokers)
     python -m app.trading.cli deposit -1000      # ...or took out
@@ -54,7 +55,7 @@ def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("status", "propose", "submit", "reconcile", "adopt-baseline", "check", "audit-statement"):
+    for name in ("status", "propose", "submit", "reconcile", "adopt-baseline", "check", "ping", "audit-statement"):
         sub.add_parser(name)
     sub.add_parser("deposit").add_argument("amount", type=float)
     sub.add_parser("archive").add_argument("label")
@@ -108,6 +109,13 @@ def main(argv=None) -> int:
 
         broker = make_broker()
         try:
+            if args.cmd == "ping":
+                try:
+                    print(f"ok {broker.name} {broker.account_id()}")
+                    return 0
+                except Exception as e:
+                    print(f"broker API not answering: {type(e).__name__}: {e}")
+                    return 1
             if args.cmd == "check":
                 return _check(broker)
             if args.cmd == "propose":

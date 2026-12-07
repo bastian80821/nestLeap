@@ -1,4 +1,7 @@
-nestleap.au, www.nestleap.au {
+# SITE_ADDRESS (docker-compose.yml): "nestleap.au, www.nestleap.au" when Caddy faces the
+# internet and gets certificates itself; "http://nestleap.au, http://www.nestleap.au" behind
+# a Cloudflare Tunnel, which terminates HTTPS and forwards plain HTTP to caddy:80.
+{$SITE_ADDRESS} {
     handle /api/* {
         reverse_proxy backend:8000
     }

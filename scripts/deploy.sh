@@ -1,5 +1,5 @@
 #!/bin/bash
-# Deploy the latest main to this server. Run on the server from /root/stock_platform:
+# Deploy the latest main to this server. Run on the server from the checkout (~/stock_platform):
 #   ./scripts/deploy.sh
 # Backs up the database first, rebuilds images, waits for health, prints status.
 set -euo pipefail
@@ -18,8 +18,9 @@ echo "   $before -> $after"
 
 profiles=""
 if grep -qE '^TRADING_BROKER=ibkr' .env 2>/dev/null; then profiles="--profile ibkr"; fi
+if grep -qE '^CLOUDFLARE_TUNNEL_TOKEN=.' .env 2>/dev/null; then profiles="$profiles --profile tunnel"; fi
 
-if [ -n "$profiles" ]; then
+if [[ "$profiles" == *ibkr* ]]; then
   # The gateway runs as uid 1000; a fresh settings volume is created root-owned.
   docker volume create stock_platform_ib_settings >/dev/null
   docker run --rm --user 0 -v stock_platform_ib_settings:/d --entrypoint chown ghcr.io/gnzsnz/ib-gateway:stable -R 1000:1000 /d
