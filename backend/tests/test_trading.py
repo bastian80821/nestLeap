@@ -496,3 +496,68 @@ def test_audit_flags_ibkr_fill_without_commission(env):
     db.commit()
     fees = [c for c in au.weekly_audit(db, broker, run.id).checks if c["name"] == "fees"][0]
     assert not fees["ok"] and "without a commission" in fees["detail"]
+
+
+def test_agent_key_is_scoped_to_trading(env, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    db, broker, *_ = env
+    monkeypatch.setattr(settings, "trading_agent_key", "agent-secret")
+    add_round(db, ROUND)
+    run = ex.propose(db, broker, today=ROUND.date())
+    agent = {"X-Admin-Key": "agent-secret"}
+    with TestClient(app.main.app) as client:
+        s = client.get("/api/admin/trading/summary", headers=agent).json()
+        assert s["awaiting_approval"] and s["run_id"] == run.id and f"Run {run.id}" in s["text"]
+        assert client.get("/api/admin/trading", headers=agent).status_code == 200
+        assert client.post(f"/api/admin/trading/runs/{run.id}/approve", headers=agent).json()["status"] == "approved"
+        assert client.post("/api/admin/trading/kill?on=true&reason=odd", headers=agent).json()["kill_switch"] is True
+        assert client.post("/api/admin/trading/kill?on=false", headers=agent).status_code == 403
+        assert client.get("/api/admin/trading/tax-report?year=2026", headers=agent).status_code == 403
+        assert client.get("/api/admin/trading/summary", headers={"X-Admin-Key": "wrong"}).status_code == 403
+        assert client.get("/api/admin/trading/summary").status_code == 403
+    approved = db.query(TradingEvent).filter_by(kind="approved").one()
+    assert "by life-agent" in approved.message and approved.details == {"run_id": run.id, "by": "life-agent"}
+    assert ex.kill_switch(db) == (True, "life-agent: odd")
+    assert not failed(au.weekly_audit(db, broker, run.id)) - {"cash"}  # approval via the agent passes the audit
+
+
+def test_agent_key_unset_grants_nothing(env, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(settings, "trading_agent_key", "")
+    with TestClient(app.main.app) as client:
+        assert client.get("/api/admin/trading/summary", headers={"X-Admin-Key": ""}).status_code == 403
+
+
+def test_summary_text(env):
+    db, broker, prices, market = env
+    market["state"] = MarketState(450.0, 480.0)  # SPY below its 200-day average
+    add_round(db, ROUND)
+    run = ex.propose(db, broker, today=ROUND.date())
+    s = ex.summary(db)
+    assert s["risk_off"] and "RISK-OFF" in s["text"] and "holding 30% cash" in s["text"]
+    assert "AWAITING APPROVAL" in s["text"] and s["text"].count("• BUY") == len(s["orders"]) == 2
+    assert "upside to fair value" in s["text"] and "Buy:" not in s["text"]
+    ex.decide_run(db, run.id, approve=True)
+    ex.submit(db, broker, now_utc=monday_open())
+    ex.sync(db, broker, end_of_day=True)
+    s = ex.summary(db)
+    assert s["text"].count("[filled ") == 2 and s["run_status"] == "done"
+
+
+def test_notifications_carry_kind_and_run(env, monkeypatch):
+    import httpx
+
+    db, broker, *_ = env
+    sent = []
+    monkeypatch.setattr(settings, "notify_url", "http://receiver/nestleap")
+    monkeypatch.setattr(settings, "notify_token", "tok")
+    monkeypatch.setattr(httpx, "post", lambda url, content, headers, timeout: sent.append((url, headers)))
+    add_round(db, ROUND)
+    run = ex.propose(db, broker, today=ROUND.date())
+    proposed = [h for _, h in sent if h["X-NestLeap-Kind"] == "proposed"]
+    assert proposed and proposed[0]["X-NestLeap-Run"] == str(run.id)
+    assert proposed[0]["X-NestLeap-Mode"] == "paper" and proposed[0]["Authorization"] == "Bearer tok"
+    ex.decide_run(db, run.id, approve=True, who="life-agent")
+    assert any(h["X-NestLeap-Kind"] == "approved" and h["X-NestLeap-Run"] == str(run.id) for _, h in sent)

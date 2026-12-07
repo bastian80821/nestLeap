@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Restarts IB Gateway when its API stops answering (two failed pings in a row), at most
-# once every 2 hours, and sends a notification. Cron: every 15 minutes.
+# once every 2 hours and only in daytime, and sends a notification. Cron: every 15 minutes.
 # A restart is a fresh login: on a live account that means a 2FA push to your phone.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -18,8 +18,23 @@ fails=$((fails + 1)); echo "$fails" > "$STATE.fails"
 echo "[$(date -u +%FT%TZ)] gateway ping failed ($fails in a row)"
 [ "$fails" -ge 2 ] || exit 0
 
+# A restart is a fresh login, which on a live account means a 2FA push to the phone.
+# Only restart 06:00-20:59 UTC (07-22 Berlin in winter): nothing trades at night, and the
+# Monday 13:00 UTC catch-up re-proposes a week whose Sunday proposal failed.
+hour=$(date -u +%H)
+if [ "$((10#$hour))" -lt 6 ] || [ "$((10#$hour))" -ge 21 ]; then
+  echo "[$(date -u +%FT%TZ)] night: not restarting (would need a 2FA approval)"
+  exit 1
+fi
+
 notify_url=$(grep '^NOTIFY_URL=' .env | cut -d= -f2-)
-send() { [ -n "$notify_url" ] && curl -fsS -m 10 -H "Title: NestLeap: IB Gateway" -H "Priority: high" -d "$1" "$notify_url" >/dev/null || true; }
+notify_token=$(grep '^NOTIFY_TOKEN=' .env | cut -d= -f2-)
+send() {
+  [ -n "$notify_url" ] || return 0
+  local h=(-H "Title: NestLeap: IB Gateway" -H "Priority: high" -H "X-NestLeap-Kind: gateway_restart" -H "X-NestLeap-Level: error")
+  [ -n "$notify_token" ] && h+=(-H "Authorization: Bearer $notify_token")
+  curl -fsS -m 10 "${h[@]}" -d "$1" "$notify_url" >/dev/null || true
+}
 
 if [ $((now - last)) -lt 7200 ]; then
   [ "$fails" -eq 4 ] && send "IB Gateway still not answering after a restart. Trading is paused; check docker compose logs ib-gateway."

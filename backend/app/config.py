@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     ib_flex_query_id: str = ""
     # Optional push notifications: any ntfy-compatible URL, e.g. https://ntfy.sh/<secret-topic>
     notify_url: str = ""
+    notify_token: str = ""  # sent as Bearer token to NOTIFY_URL (local receivers)
+    # Scoped key for an assistant (life-agent): may read the trading status/summary,
+    # approve or reject a proposed week and halt trading — nothing else.
+    trading_agent_key: str = ""
 
     model_config = {"env_file": ".env", "extra": "ignore"}
 

@@ -57,6 +57,17 @@ def _require_admin(x_admin_key: str = Header(None)):
         raise HTTPException(403, "Invalid admin key")
 
 
+def _trading_caller(x_admin_key: str = Header(None)) -> str:
+    """Broker-trading endpoints accept the admin key or the scoped TRADING_AGENT_KEY."""
+    import hmac
+
+    if x_admin_key and hmac.compare_digest(x_admin_key, settings.admin_key):
+        return "admin page"
+    if settings.trading_agent_key and x_admin_key and hmac.compare_digest(x_admin_key, settings.trading_agent_key):
+        return "life-agent"
+    raise HTTPException(403, "Invalid admin key")
+
+
 def _latest_per_ticker(db: Session):
     subq = (
         db.query(
@@ -258,32 +269,41 @@ def admin_rebalance(db: Session = Depends(get_db)):
 # BROKER TRADING (admin) — approvals and kill switch; trades run from cron.
 # ══════════════════════════════════════════════════════════════════════════════
 
-@app.get("/api/admin/trading", dependencies=[Depends(_require_admin)])
-def admin_trading_status(db: Session = Depends(get_db)):
+@app.get("/api/admin/trading")
+def admin_trading_status(db: Session = Depends(get_db), caller: str = Depends(_trading_caller)):
     return trading.status(db)
 
 
-@app.post("/api/admin/trading/runs/{run_id}/approve", dependencies=[Depends(_require_admin)])
-def admin_trading_approve(run_id: int, db: Session = Depends(get_db)):
+@app.get("/api/admin/trading/summary")
+def admin_trading_summary(db: Session = Depends(get_db), caller: str = Depends(_trading_caller)):
+    """Short plain-text state for chat (current run, orders, risk-off, last audit, problems)."""
+    return trading.summary(db)
+
+
+@app.post("/api/admin/trading/runs/{run_id}/approve")
+def admin_trading_approve(run_id: int, db: Session = Depends(get_db), caller: str = Depends(_trading_caller)):
     try:
-        run = trading.decide_run(db, run_id, approve=True, who="admin page")
+        run = trading.decide_run(db, run_id, approve=True, who=caller)
     except ValueError as e:
         raise HTTPException(409, str(e))
     return {"run_id": run.id, "status": run.status}
 
 
-@app.post("/api/admin/trading/runs/{run_id}/reject", dependencies=[Depends(_require_admin)])
-def admin_trading_reject(run_id: int, db: Session = Depends(get_db)):
+@app.post("/api/admin/trading/runs/{run_id}/reject")
+def admin_trading_reject(run_id: int, db: Session = Depends(get_db), caller: str = Depends(_trading_caller)):
     try:
-        run = trading.decide_run(db, run_id, approve=False, who="admin page")
+        run = trading.decide_run(db, run_id, approve=False, who=caller)
     except ValueError as e:
         raise HTTPException(409, str(e))
     return {"run_id": run.id, "status": run.status}
 
 
-@app.post("/api/admin/trading/kill", dependencies=[Depends(_require_admin)])
-def admin_trading_kill(on: bool, reason: str = "admin page", db: Session = Depends(get_db)):
-    trading.set_kill_switch(db, on, reason)
+@app.post("/api/admin/trading/kill")
+def admin_trading_kill(on: bool, reason: str = "admin page", db: Session = Depends(get_db),
+                       caller: str = Depends(_trading_caller)):
+    if not on and caller != "admin page":
+        raise HTTPException(403, "Only the admin key can resume trading")
+    trading.set_kill_switch(db, on, reason if caller == "admin page" else f"{caller}: {reason}")
     on_now, why = trading.kill_switch(db)
     return {"kill_switch": on_now, "reason": why}
 

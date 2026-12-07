@@ -28,6 +28,12 @@ services:
       - IB_PORT=${IB_PORT:-4004}
       - IB_ACCOUNT=${IB_ACCOUNT:-}
       - NOTIFY_URL=${NOTIFY_URL:-}
+      - NOTIFY_TOKEN=${NOTIFY_TOKEN:-}
+      # Scoped key for life-agent: trading status/summary, approve/reject, halt. See docs/LIFE_AGENT.md.
+      - TRADING_AGENT_KEY=${TRADING_AGENT_KEY:-}
+    # Lets NOTIFY_URL reach a receiver on the host (e.g. http://host.docker.internal:<port>/...).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
       interval: 15s

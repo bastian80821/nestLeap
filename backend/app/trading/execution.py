@@ -19,8 +19,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import asdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -69,7 +70,7 @@ def event(db: Session, kind: str, message: str, level: str = "info", details: di
                         prev_hash=prev, hash=event_hash(prev, level, kind, message, details, created)))
     db.commit()
     if push or level == "error":
-        notify(kind.replace("_", " "), message, level)
+        notify(kind.replace("_", " "), message, level, kind=kind, details=details, mode=mode())
     else:
         getattr(logger, "warning" if level == "warning" else "info")(f"[{kind}] {message}")
 
@@ -346,7 +347,8 @@ def decide_run(db: Session, run_id: int, approve: bool, who: str = "admin") -> T
     db.commit()
     for o in changed:
         order_event(db, o, f"by {who}")
-    event(db, "approved" if approve else "rejected", f"Run {run_id} {run.status} by {who}", push=True)
+    event(db, "approved" if approve else "rejected", f"Run {run_id} {run.status} by {who}",
+          details={"run_id": run_id, "by": who}, push=True)
     return run
 
 
@@ -366,7 +368,8 @@ def submit(db: Session, broker: Broker, now_utc: datetime | None = None) -> int:
             order_event(db, o)
         run.status = "expired"
         db.commit()
-        event(db, "expired", f"Run {run.id} expired before it could be submitted", level="warning", push=True)
+        event(db, "expired", f"Run {run.id} expired before it could be submitted", level="warning",
+              details={"run_id": run.id}, push=True)
         return 0
     if not market_open(now):
         logger.info("submit: US market not open (or closing within 30 min); will retry")
@@ -489,7 +492,7 @@ def submit(db: Session, broker: Broker, now_utc: datetime | None = None) -> int:
     blocked = [o for o in orders if o.status == "blocked"]
     event(db, "submitted", f"Run {run.id}: {placed} orders sent to {broker.name}"
           + (f", {len(blocked)} blocked: " + "; ".join(f"{o.ticker} ({o.block_reason})" for o in blocked)
-             if blocked else ""), level="warning" if blocked else "info", push=True)
+             if blocked else ""), level="warning" if blocked else "info", details={"run_id": run.id}, push=True)
     return placed
 
 
@@ -606,7 +609,8 @@ def sync(db: Session, broker: Broker, end_of_day: bool = False) -> dict:
                                                      TradingOrder.status.in_(("cancelled", "failed"))).count()
             event(db, "week_done", f"Run {run.id}: {filled} filled, {unfilled} unfilled/failed. New money drawn "
                   f"{cur} {drawn_for_run(db, run.id):,.2f}; pool {cur} {pool_balance(db):,.2f}; proceeds "
-                  f"${proceeds_balance(db):,.2f}", level="warning" if unfilled else "info", push=True)
+                  f"${proceeds_balance(db):,.2f}", level="warning" if unfilled else "info",
+                  details={"run_id": run.id}, push=True)
     return counts
 
 
@@ -751,4 +755,67 @@ def status(db: Session) -> dict:
         },
         "events": [{"at": e.created_at.isoformat() if e.created_at else None, "level": e.level,
                     "kind": e.kind, "message": e.message} for e in events],
+    }
+
+
+# ── short summary (Telegram / life-agent) ────────────────────────────────────
+
+def _order_line(o: TradingOrder) -> str:
+    why = re.sub(r"^(Buy|Sell|Trim)[^:]*:\s*", "", o.reason or "")
+    why = re.sub(r",\s*\d+(\.\d+)? shares?$", "", why)
+    qty = f"{o.quantity:g}" if o.quantity else "?"
+    head = f"{o.side.upper()} {qty} {o.ticker} ~${o.est_value:,.0f}"
+    if o.status == "filled":
+        state = f"filled {o.filled_qty:g} @ ${o.avg_fill_price:,.2f}" + (f", fee ${o.commission:,.2f}" if o.commission else "")
+    elif o.status == "blocked":
+        state = f"blocked: {o.block_reason}"
+    elif o.status in ("submitted", "partially_filled"):
+        state = f"{o.status.replace('_', ' ')}, limit ${o.limit_price:,.2f}" if o.limit_price else o.status
+    elif o.status in ("proposed", "approved"):
+        state = ""
+    else:
+        state = o.status
+    return f"• {head} — {why}" + (f" [{state}]" if state else "")
+
+
+def summary(db: Session) -> dict:
+    """Compact state of the broker book for chat: the current run, its orders, last audit, recent problems."""
+    from .models import AuditReport
+
+    on, reason = kill_switch(db)
+    cur = settings.trading_currency
+    run = db.query(TradingRun).filter_by(mode=mode()).order_by(TradingRun.id.desc()).first()
+    orders = db.query(TradingOrder).filter_by(run_id=run.id).order_by(TradingOrder.id).all() if run else []
+    audit = db.query(AuditReport).filter_by(mode=mode()).order_by(AuditReport.id.desc()).first()
+    since = _now() - timedelta(hours=24)
+    problems = (db.query(TradingEvent).filter(TradingEvent.level == "error", TradingEvent.created_at >= since)
+                .order_by(TradingEvent.id.desc()).limit(3).all())
+
+    lines = [f"NestLeap {mode().upper()} · pool {cur} {pool_balance(db):,.0f} · proceeds ${proceeds_balance(db):,.0f}"
+             + (f" · HALTED: {reason}" if on else "")]
+    if run:
+        lines.append(f"Run {run.id} · week of {run.round_date} · {run.status.replace('_', ' ').upper()}")
+        if run.risk_off:
+            lines.append(f"RISK-OFF: S&P 500 below its 200-day average, holding "
+                         f"{strategy_config().risk_off_cash_pct:.0%} cash")
+        lines.append(f"Budget ${run.budget_usd or 0:,.0f} · new money drawn {cur} {drawn_for_run(db, run.id):,.0f}"
+                     f" of {run.allowance or 0:,.0f}")
+        lines += [_order_line(o) for o in orders] or ["No orders this week"]
+        if run.status == "awaiting_approval":
+            lines.append("Orders go out from 15:00 UTC on the next trading day after approval.")
+    else:
+        lines.append("No runs yet")
+    if audit:
+        lines.append(f"Last audit {audit.created_at:%Y-%m-%d}: "
+                     + ("passed" if audit.passed else f"FAILED ({audit.critical_failures} critical)")
+                     + (f", {audit.warnings} warnings" if audit.warnings else ""))
+    for e in problems:
+        lines.append(f"Problem {e.created_at:%d %b %H:%M} UTC: {e.kind}: {e.message[:160]}")
+    return {
+        "text": "\n".join(lines), "mode": mode(), "kill_switch": on, "kill_reason": reason,
+        "run_id": run.id if run else None, "run_status": run.status if run else None,
+        "awaiting_approval": bool(run and run.status == "awaiting_approval"),
+        "risk_off": bool(run and run.risk_off),
+        "orders": [{"id": o.id, "side": o.side, "ticker": o.ticker, "quantity": o.quantity,
+                    "est_value": round(o.est_value, 2), "status": o.status} for o in orders],
     }
