@@ -96,6 +96,9 @@ services:
       # New York time avoids that. Live accounts get a 2FA push on the phone at this time.
       - TWS_COLD_RESTART=${IB_COLD_RESTART:-07:05}
       - RELOGIN_AFTER_TWOFA_TIMEOUT=yes
+      # Live login 2FA: IBKR Mobile push (approve on the phone). Picks it when the account has
+      # several 2FA methods (a passkey can't be used by the headless gateway).
+      - TWOFA_DEVICE=${IB_TWOFA_DEVICE:-IB Key}
       # If the same username is logged in elsewhere, this session takes over instead of
       # waiting for a click (one session per username at IBKR).
       - EXISTING_SESSION_DETECTED_ACTION=primary
