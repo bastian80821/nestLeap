@@ -21,7 +21,8 @@ No open ports and no static IP needed. Cloudflare terminates HTTPS and forwards 
    ```
 5. `./scripts/deploy.sh` (adds the `tunnel` profile when the token is set).
 
-Without a tunnel (public IP, ports 80/443 open), leave both unset: Caddy gets certificates itself.
+Without a tunnel (public IP, ports 80/443 open), leave both unset and set `CADDY_BIND=0.0.0.0`:
+Caddy then gets certificates itself. By default its ports are bound to localhost only.
 
 ## New server
 
@@ -32,6 +33,19 @@ git clone https://github.com/bastian80821/nestLeap.git ~/stock_platform
 # copy .env and the database volume from the old server (see below), then:
 cd ~/stock_platform && ./scripts/deploy.sh && ./scripts/install-cron.sh
 ```
+
+`install-cron.sh` replaces the user's whole crontab: keep that user's crontab for NestLeap only.
+
+## Current server
+
+Since 7 Dec 2026: `ssh bastian@agentbox`, checkout `~/stock_platform`, behind the Cloudflare Tunnel
+`nestleap`. Backups in `~/backups`, logs in `~/logs`. The Hetzner server is deleted.
+
+An external monitor (`~/sites/monitor/nestleap-status.py`, outside this repo) alerts via the user's
+assistant and depends on: the `trading.sh` log lines (`trading <cmd>`, `... exited with N`), the exact
+`reconciled` line, the weekly/market/backup log markers, log names in `~/logs`, the cron times, the
+five compose service names and healthchecks, `status` JSON `kill_switch`/`kill_reason`, and
+`/var/tmp/nestleap-gateway-watchdog.fails`. Changing any of these needs the monitor updated too.
 
 ## Moving between servers
 

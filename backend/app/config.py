@@ -3,8 +3,8 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.8-flash"
-    gemini_fallback_model: str = "gemini-3-flash-preview"
+    gemini_model: str = "gemini-4-hydrogen"
+    gemini_fallback_model: str = "gemini-3.8-flash"  # used if Hydrogen fails twice for a stock
     database_url: str = "sqlite:///./nestleap.db"
     admin_key: str = "changeme"
     # Portfolio rules preset from analysis/strategy.py: "v2" or "legacy"

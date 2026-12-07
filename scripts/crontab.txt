@@ -10,6 +10,10 @@ LOGS=/var/log
 # Daily market summary
 15 6 * * *    cd $NL && API_URL=https://nestleap.au ./scripts/daily-market-summary.sh >> $LOGS/nestleap-market.log 2>&1
 
+# Catch-up: propose again Monday 13:00 if Sunday's proposal failed (e.g. gateway down).
+# Idempotent: returns the existing run when Sunday's worked.
+0 13 * * 1          $NL/scripts/trading.sh propose >> $LOGS/nestleap-trading.log 2>&1
+
 # Submit approved orders: weekdays 15:00-18:30 UTC (10:00/11:00 New York onwards, DST-proof).
 # The app itself checks the NYSE calendar and skips holidays and the last 30 min of trading.
 0,30 15-18 * * 1-5  $NL/scripts/trading.sh submit >> $LOGS/nestleap-trading.log 2>&1

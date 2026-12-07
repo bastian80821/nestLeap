@@ -48,9 +48,12 @@ services:
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    # Behind the Cloudflare Tunnel, Caddy only needs to be reachable inside Docker; the
+    # ports are bound to localhost for local checks. Set CADDY_BIND=0.0.0.0 when Caddy
+    # faces the internet directly (public IP, gets its own certificates).
     ports:
-      - "80:80"
-      - "443:443"
+      - "${CADDY_BIND:-127.0.0.1}:80:80"
+      - "${CADDY_BIND:-127.0.0.1}:443:443"
     environment:
       - SITE_ADDRESS=${SITE_ADDRESS:-nestleap.au, www.nestleap.au}
     volumes:

@@ -6,7 +6,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "== Backing up database"
-./scripts/backup-db.sh
+if [ -n "$(docker compose ps -q --status running backend 2>/dev/null)" ]; then
+  ./scripts/backup-db.sh
+else
+  echo "   backend not running (fresh server?): skipping backup"
+fi
 
 echo "== Fetching code"
 git remote set-url origin https://github.com/bastian80821/nestLeap.git
