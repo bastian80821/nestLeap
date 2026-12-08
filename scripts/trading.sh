@@ -5,7 +5,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 echo "[$(date -Iseconds)] trading $*"
-docker compose exec -T backend python -m app.trading.cli "$@"
+# One trading job at a time: they share one IBKR client ID, and IBKR refuses a second
+# connection with the same ID. A job that starts while another runs waits up to 5 minutes.
+flock -w 300 /var/tmp/nestleap-trading.lock docker compose exec -T backend python -m app.trading.cli "$@"
 status=$?
 [ $status -ne 0 ] && echo "[$(date -Iseconds)] trading $* exited with $status"
 exit $status

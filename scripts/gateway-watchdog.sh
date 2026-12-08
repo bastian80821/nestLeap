@@ -10,7 +10,9 @@ last=$(cat "$STATE.restarted" 2>/dev/null || echo 0)
 now=$(date +%s)
 
 grep -q '^TRADING_BROKER=ibkr' .env 2>/dev/null || exit 0
-if docker compose exec -T backend python -m app.trading.cli ping >/dev/null 2>&1; then
+# The ping uses its own IBKR client ID: IBKR refuses a second connection with the ID the
+# trading jobs use (17), so a ping in the same minute as a job would make one of them fail.
+if docker compose exec -T -e IB_CLIENT_ID="${WATCHDOG_CLIENT_ID:-18}" backend python -m app.trading.cli ping >/dev/null 2>&1; then
   echo 0 > "$STATE.fails"
   exit 0
 fi

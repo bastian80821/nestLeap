@@ -56,7 +56,14 @@ class IBKRBroker:
             from ib_async import IB
 
             ib = IB()
-            ib.connect(self._host, self._port, clientId=self._client_id, timeout=20)
+            try:
+                ib.connect(self._host, self._port, clientId=self._client_id, timeout=20)
+            except TimeoutError:
+                # Usually another connection briefly holding this client ID (IBKR error 326).
+                # Nothing has been sent yet, so one retry after it has gone is safe.
+                ib.disconnect()
+                time.sleep(10)
+                ib.connect(self._host, self._port, clientId=self._client_id, timeout=20)
             self._ib = ib
             if not self._account:
                 accounts = ib.managedAccounts()
