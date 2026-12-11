@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 
+class BrokerUnavailable(RuntimeError):
+    """The broker API can't be reached (IB Gateway stopped or still waiting for its login)."""
+
+
 @dataclass
 class BrokerPosition:
     ticker: str

@@ -46,6 +46,8 @@ assistant and depends on: the `trading.sh` log lines (`trading <cmd>`, `... exit
 `reconciled` line, the weekly/market/backup log markers, log names in `~/logs`, the cron times, the
 five compose service names and healthchecks, `status` JSON `kill_switch`/`kill_reason`, and
 `/var/tmp/nestleap-gateway-watchdog.fails`. Changing any of these needs the monitor updated too.
+Since 11 Dec 2026 the `ib-gateway` container is stopped most of the time and `reconcile` prints
+`reconcile skipped: IBKR logged out (...)` on days without trading (see below).
 
 ## Moving between servers
 
@@ -58,11 +60,24 @@ username, and two cron schedules would submit orders twice).
 3. New server: deploy, `trading.sh check`, `trading.sh reconcile`, `install-cron.sh`.
 4. Switch DNS / the tunnel hostnames. Then `docker compose down` on the old server.
 
-## Keeping IB Gateway logged in
+## IBKR login: one session per trading week
 
-- Nightly restart at 23:59 New York reuses the session (no login).
-- IBKR requires a full logout once a week; `TWS_COLD_RESTART` (`IB_COLD_RESTART`, default `07:05`
-  New York) does a fresh login every Sunday. Live accounts get a 2FA push at that time.
-- `scripts/gateway-watchdog.sh` (cron, every 15 min) restarts the gateway after two failed API pings,
-  at most once per 2 hours, and notifies via `NOTIFY_URL`. Set `NOTIFY_URL`: without it, failures
-  only show in the admin page events.
+IB Gateway is **off** unless NestLeap needs IBKR. Every gateway start is a fresh login, and on a
+live account each login is an IBKR Mobile push, so the gateway never starts by itself:
+no restart policy, `deploy.sh` doesn't start it, and a missed push isn't retried by the gateway
+(`TWOFA_TIMEOUT_ACTION=exit`, `RELOGIN_AFTER_TWOFA_TIMEOUT=no`).
+
+`scripts/gateway-watchdog.sh` (cron, every 15 min) asks the backend (`trading.sh gateway-wanted`)
+and starts or stops the gateway:
+- **Logged in:** from 30 min before the NYSE open on the first trading day after you approve a
+  week, while orders are open, and for the check against the account after the trading day
+  (19:45 UTC cancel, 22:00 UTC reconcile and audit). Then it logs out.
+- **Not logged in:** proposing (it works from NestLeap's own records, checked against IBKR at the
+  end of every session), weeks without approved orders, nights, weekends, after reboots.
+- Each login is announced first (`login_needed` via `NOTIFY_URL`). If the push isn't approved,
+  it tries again after 30 min, at most 3 times a day, never 21:00-06:00 UTC, then sends `login_failed`.
+- For a manual check: `./scripts/trading.sh session 30` (logs in within 15 min, any time of day),
+  then `./scripts/trading.sh check`; `session 0` ends it early.
+
+While IBKR is logged out, `submit`, `sync`, `reconcile` and `audit` print `<cmd> skipped: IBKR
+logged out (...)` and exit 0. Only one machine may run the gateway (one session per username).

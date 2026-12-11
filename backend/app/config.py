@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     trading_limit_offset: float = 0.005  # limit = price +0.5% for buys, -0.5% for sells
     trading_fractional: bool = True  # broker accepts fractional-share orders
     trading_sim_state: str = "/app/data/sim_broker.json"
+    # Time zone for times shown to you (approval messages, chat summary)
+    trading_display_tz: str = "Europe/Berlin"
     ib_host: str = "ib-gateway"
     ib_port: int = 4004  # gnzsnz/ib-gateway relays paper on 4004, live on 4003
     ib_client_id: int = 17

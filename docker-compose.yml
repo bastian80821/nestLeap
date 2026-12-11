@@ -83,25 +83,28 @@ services:
     depends_on:
       - caddy
 
-  # Interactive Brokers gateway (headless, auto-login via IBC). Only starts with
-  # `docker compose --profile ibkr up -d`. No ports are published: only the backend
-  # reaches it on the internal network (4004 = paper, 4003 = live).
+  # Interactive Brokers gateway (headless, auto-login via IBC). No ports are published: only
+  # the backend reaches it on the internal network (4004 = paper, 4003 = live).
+  # It is OFF unless NestLeap needs IBKR (around a trading day with approved orders):
+  # scripts/gateway-watchdog.sh starts and stops it. Every start is a fresh login, which on a
+  # live account is an IBKR Mobile push, so it never starts by itself (no restart policy, not
+  # started by deploy.sh) and gives up after a missed push instead of retrying.
   ib-gateway:
     image: ghcr.io/gnzsnz/ib-gateway:stable
     profiles: ["ibkr"]
-    restart: unless-stopped
+    restart: "no"
     environment:
       - TWS_USERID=${IB_USERNAME:-}
       - TWS_PASSWORD=${IB_PASSWORD:-}
       - TRADING_MODE=${IB_GATEWAY_MODE:-paper}
       - READ_ONLY_API=no
-      - TWOFA_TIMEOUT_ACTION=restart
+      - TWOFA_TIMEOUT_ACTION=exit
       - AUTO_RESTART_TIME=11:59 PM
       # IBKR requires a full logout once a week: the Sunday nightly restart can't reuse its
       # session token and hangs on a dialog. A cold restart (fresh login) every Sunday at this
       # New York time avoids that. Live accounts get a 2FA push on the phone at this time.
       - TWS_COLD_RESTART=${IB_COLD_RESTART:-07:05}
-      - RELOGIN_AFTER_TWOFA_TIMEOUT=yes
+      - RELOGIN_AFTER_TWOFA_TIMEOUT=no
       # Live login 2FA: IBKR Mobile push (approve on the phone). Picks it when the account has
       # several 2FA methods (a passkey can't be used by the headless gateway).
       - TWOFA_DEVICE=${IB_TWOFA_DEVICE:-IB Key}

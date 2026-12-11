@@ -15,7 +15,7 @@ import logging
 import time
 from typing import Callable
 
-from .broker import BrokerPosition, Conversion, Execution, OrderUpdate
+from .broker import BrokerPosition, BrokerUnavailable, Conversion, Execution, OrderUpdate
 
 logger = logging.getLogger(__name__)
 
@@ -57,13 +57,18 @@ class IBKRBroker:
 
             ib = IB()
             try:
-                ib.connect(self._host, self._port, clientId=self._client_id, timeout=20)
-            except TimeoutError:
-                # Usually another connection briefly holding this client ID (IBKR error 326).
-                # Nothing has been sent yet, so one retry after it has gone is safe.
+                try:
+                    ib.connect(self._host, self._port, clientId=self._client_id, timeout=20)
+                except (TimeoutError, OSError):
+                    # Often another connection briefly holding this client ID (IBKR error 326).
+                    # Nothing has been sent yet, so one retry after it has gone is safe.
+                    ib.disconnect()
+                    time.sleep(10)
+                    ib.connect(self._host, self._port, clientId=self._client_id, timeout=20)
+            except (TimeoutError, OSError) as e:
                 ib.disconnect()
-                time.sleep(10)
-                ib.connect(self._host, self._port, clientId=self._client_id, timeout=20)
+                raise BrokerUnavailable(f"IB Gateway not answering at {self._host}:{self._port} "
+                                        f"({type(e).__name__}: {e})") from e
             self._ib = ib
             if not self._account:
                 accounts = ib.managedAccounts()

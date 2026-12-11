@@ -68,7 +68,8 @@ Kinds you'll see:
 | `expired` | approved run not sent within 6 days | forward |
 | `pool_low` | pool money nearly used up | forward (the user deposits and records it) |
 | `kill_switch` | trading halted or resumed | forward, high priority when ON |
-| `gateway_restart` | watchdog restarted IB Gateway | forward. On live this needs the user's IBKR Mobile 2FA approval |
+| `login_needed` | NestLeap is logging in to IBKR now (about 30 min before the market opens, the trading day after an approval) | forward **immediately**, high priority: the user approves the IBKR Mobile push that follows within a few minutes. A push without this message first is not from NestLeap |
+| `login_failed` | 3 logins today weren't approved; trading waits for the next trading day | forward, high priority |
 | level `error` (e.g. `order_failed`, `fx_failed`, `sync_failed`, `propose_error`, `submit_error`) | failures | forward, high priority |
 | `fx`, `baseline`, `archived`, audit results | informational | forward or batch into the brief |
 
@@ -108,9 +109,17 @@ Changing `NOTIFY_URL` is the only NestLeap change for you to make. Don't edit Ne
 `.env` values, and don't run trading commands. Describe any other need to the user, for the NestLeap session.
 
 **Your existing monitor** depends on NestLeap log formats (see `docs/HOSTING.md`). None of them changed.
-New since that list: a Monday 13:00 UTC `trading.sh propose` cron line (catch-up), and the watchdog
-doesn't restart the gateway between 21:00 and 06:00 UTC: it logs `night: not restarting` and exits 1,
-so the fail count can stay at 2+ overnight.
+**Changed 11 Dec 2026 (weekly IBKR session):** IB Gateway is now **off** most of the time and logs in
+only around a trading day with approved orders (see `docs/HOSTING.md`, "IBKR login"). For your monitor:
+- `ib-gateway` being stopped is normal. Alert only if the summary's `ibkr_session.wanted` is true and
+  the gateway still isn't answering (or on `login_failed`).
+- On days without trading, `trading.sh reconcile` prints `reconcile skipped: IBKR logged out (...)` and
+  exits 0 instead of `reconciled`. Don't alert on a missing `reconciled` line for those days.
+- The watchdog log now says `starting gateway, login attempt N`, `logging in, waiting for the IBKR Mobile
+  approval`, `gateway stopped, IBKR logged out`, `night: not logging in`. The fails file counts failed
+  logins today while a session is wanted (0 otherwise).
+- The summary has a new line `IBKR: logged out · next login <time>` or `IBKR: session now (...)`, and a
+  field `ibkr_session` (`wanted`, `reason`, `next_login`).
 
 **IBKR Flex.** NestLeap's monthly statement audit needs its own Flex query (Activity, XML, sections
 *Trades* with *Order Reference*, and *Cash Transactions*). It can use the same Flex token as yours. That's

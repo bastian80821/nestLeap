@@ -31,7 +31,10 @@ if [[ "$profiles" == *ibkr* ]]; then
 fi
 
 echo "== Building and starting"
-docker compose $profiles up -d --build
+# Everything except IB Gateway: it logs in only when NestLeap needs IBKR (gateway-watchdog.sh),
+# because each login is a 2FA push on a live account. A running gateway is left as it is.
+services=$(docker compose $profiles config --services | grep -vx ib-gateway)
+docker compose $profiles up -d --build $services
 
 echo "== Waiting for backend health"
 for i in $(seq 1 30); do

@@ -166,7 +166,8 @@ def _fx_or_fail(db: Session, step: str) -> float | None:
 
 # ── guards & calendar ────────────────────────────────────────────────────────
 
-def _guard(db: Session, broker: Broker, step: str) -> bool:
+def _guard(db: Session, broker: Broker | None, step: str) -> bool:
+    """broker=None: checks that don't need the broker (mode, kill switch) only."""
     if mode() not in ("paper", "live"):
         logger.info(f"{step}: trading mode is {mode()!r}, nothing to do")
         return False
@@ -174,6 +175,8 @@ def _guard(db: Session, broker: Broker, step: str) -> bool:
     if on:
         event(db, f"{step}_halted", f"Kill switch is on ({reason}); {step} skipped", level="warning")
         return False
+    if broker is None:
+        return True
     acct = broker.account_id()
     if broker.name == "ibkr":  # IBKR paper accounts start with "DU". Never let the modes cross.
         is_paper = acct.upper().startswith("DU")
@@ -215,8 +218,34 @@ def strategy_states(db: Session, max_analysis_id: int | None = None):
     return rounds, states
 
 
+def recorded_holdings(db: Session, allowed: set[str]) -> dict[str, Position]:
+    """Holdings from NestLeap's own records: the baseline plus every fill since (the same
+    numbers reconcile checks against the broker). Cost basis: fills plus fees, reduced
+    proportionally on sells; baseline shares use the average cost IBKR reported at the last
+    reconcile."""
+    snap = json.loads(get_setting(db, f"account_snapshot_{mode()}", "{}")).get("positions", {})
+    out: dict[str, list[float]] = {}
+    for t, q in json.loads(get_setting(db, f"position_baseline_{mode()}", "{}")).items():
+        if abs(float(q)) > 1e-9:
+            out[t] = [float(q), float(q) * float((snap.get(t) or [0, 0])[1])]
+    rows = (db.query(TradingOrder).join(TradingRun, TradingRun.id == TradingOrder.run_id)
+            .filter(TradingRun.mode == mode(), TradingOrder.filled_qty > 0).order_by(TradingOrder.id).all())
+    for o in rows:
+        shares, cost = out.get(o.ticker, [0.0, 0.0])
+        if o.side == "buy":
+            out[o.ticker] = [shares + o.filled_qty, cost + o.filled_qty * (o.avg_fill_price or 0.0) + (o.commission or 0.0)]
+        else:
+            left = shares - o.filled_qty
+            out[o.ticker] = [left, cost * left / shares if shares > 1e-9 else 0.0]
+    return {t: Position(q, c) for t, (q, c) in out.items() if q > 1e-6 and t in allowed}
+
+
 def propose(db: Session, broker: Broker, today: date | None = None) -> TradingRun | None:
-    if not _guard(db, broker, "propose"):
+    # IBKR is logged out between trading sessions, so the proposal works from NestLeap's own
+    # records (checked against IBKR at the end of every session). The account itself is checked
+    # again when the orders go out: positions, prices and cash.
+    from_records = broker.name == "ibkr"
+    if not _guard(db, None if from_records else broker, "propose"):
         return None
     from ..analysis.portfolio import _spy_market_state
 
@@ -245,13 +274,18 @@ def propose(db: Session, broker: Broker, today: date | None = None) -> TradingRu
     pool, proceeds = pool_balance(db), proceeds_balance(db)
     allowance = max(0.0, min(settings.trading_weekly_new_money, pool))
     budget = max(0.0, proceeds) + allowance * fx
-    balances = broker.cash_balances()
-    broker_cash_usd = sum(v * (1.0 if c == "USD" else (fx if c == cur else 0.0)) for c, v in balances.items())
-    cash = max(0.0, min(budget, broker_cash_usd))
-
     allowed = universe()
-    held = broker.positions()
-    holdings = {t: Position(p.shares, p.shares * p.avg_cost) for t, p in held.items() if t in allowed}
+    if from_records:
+        cash = budget  # submit caps buys by the account's actual cash
+        holdings = recorded_holdings(db, allowed)
+        held = {t: p.shares for t, p in holdings.items()}
+    else:
+        balances = broker.cash_balances()
+        broker_cash_usd = sum(v * (1.0 if c == "USD" else (fx if c == cur else 0.0)) for c, v in balances.items())
+        cash = max(0.0, min(budget, broker_cash_usd))
+        positions = broker.positions()
+        holdings = {t: Position(p.shares, p.shares * p.avg_cost) for t, p in positions.items() if t in allowed}
+        held = {t: p.shares for t, p in positions.items()}
     holdings_value = sum(p.shares * (states[t].last_price or 0) for t, p in holdings.items() if t in states)
     idx = len(rounds) - 1
     orders = decide(cfg, holdings, cash, states, idx, cov, market)
@@ -262,6 +296,7 @@ def propose(db: Session, broker: Broker, today: date | None = None) -> TradingRu
         "market": {"spy_price": market.spy_price, "spy_sma200": market.spy_sma200},
         "config": {k: (v if v not in (float("inf"),) else "inf") for k, v in asdict(cfg).items()},
         "fx_rate": fx, "pool": pool, "proceeds": proceeds, "allowance": allowance,
+        "holdings_source": "records" if from_records else "broker",
     }
     run = TradingRun(mode=mode(), broker=broker.name, round_date=round_date, status="no_trades",
                      coverage=cov, risk_off=int(market.risk_off), fx_rate=fx, pool_before=pool,
@@ -291,9 +326,8 @@ def propose(db: Session, broker: Broker, today: date | None = None) -> TradingRu
             else:
                 buys_total += value
         elif o.action == "sell":
-            have = held.get(o.ticker)
-            if not have or qty > have.shares + 1e-6:
-                block = "sell exceeds broker position"
+            if qty > held.get(o.ticker, 0.0) + 1e-6:
+                block = "sell exceeds position"
         row = TradingOrder(
             run_id=run.id, ticker=o.ticker, side=o.action, quantity=qty, strategy_quantity=o.shares,
             est_price=o.price, est_value=value, reason=reason[:250], analysis_id=latest_ids.get(o.ticker),
@@ -347,29 +381,40 @@ def decide_run(db: Session, run_id: int, approve: bool, who: str = "admin") -> T
     db.commit()
     for o in changed:
         order_event(db, o, f"by {who}")
-    event(db, "approved" if approve else "rejected", f"Run {run_id} {run.status} by {who}",
-          details={"run_id": run_id, "by": who}, push=True)
+    msg = f"Run {run_id} {run.status} by {who}"
+    if approve and settings.trading_broker == "ibkr":
+        msg += f". IBKR login {login_text(next_submit_login(now))}: approve the IBKR Mobile push then"
+    event(db, "approved" if approve else "rejected", msg, details={"run_id": run_id, "by": who}, push=True)
     return run
 
 
 # ── submit ───────────────────────────────────────────────────────────────────
 
-def submit(db: Session, broker: Broker, now_utc: datetime | None = None) -> int:
-    if not _guard(db, broker, "submit"):
-        return 0
-    now = now_utc or _now()
+def approved_run(db: Session, now: datetime | None = None) -> TradingRun | None:
+    """The approved run waiting to go out; expires it (and returns None) once it's too old."""
+    now = now or _now()
     run = (db.query(TradingRun).filter_by(mode=mode(), status="approved")
            .order_by(TradingRun.id.desc()).first())
-    if run is None:
+    if run is None or (now.date() - run.round_date).days <= MAX_SUBMIT_AGE_DAYS:
+        return run
+    for o in db.query(TradingOrder).filter_by(run_id=run.id, status="approved"):
+        o.status = "expired"
+        order_event(db, o)
+    run.status = "expired"
+    db.commit()
+    event(db, "expired", f"Run {run.id} expired before it could be submitted", level="warning",
+          details={"run_id": run.id}, push=True)
+    return None
+
+
+def submit(db: Session, broker: Broker, now_utc: datetime | None = None) -> int:
+    now = now_utc or _now()
+    if approved_run(db, now) is None:
         return 0
-    if (now.date() - run.round_date).days > MAX_SUBMIT_AGE_DAYS:
-        for o in db.query(TradingOrder).filter_by(run_id=run.id, status="approved"):
-            o.status = "expired"
-            order_event(db, o)
-        run.status = "expired"
-        db.commit()
-        event(db, "expired", f"Run {run.id} expired before it could be submitted", level="warning",
-              details={"run_id": run.id}, push=True)
+    if not _guard(db, broker, "submit"):
+        return 0
+    run = approved_run(db, now)
+    if run is None:
         return 0
     if not market_open(now):
         logger.info("submit: US market not open (or closing within 30 min); will retry")
@@ -604,6 +649,7 @@ def sync(db: Session, broker: Broker, end_of_day: bool = False) -> dict:
                                              TradingOrder.status.in_(OPEN_STATUSES)).count():
             run.status = "done"
             db.commit()
+            set_setting(db, f"reconcile_pending_{mode()}", "1")  # check the account before logging out
             filled = db.query(TradingOrder).filter_by(run_id=run.id, status="filled").count()
             unfilled = db.query(TradingOrder).filter(TradingOrder.run_id == run.id,
                                                      TradingOrder.status.in_(("cancelled", "failed"))).count()
@@ -690,9 +736,106 @@ def reconcile(db: Session, broker: Broker, tolerance_shares: float = 1e-3) -> bo
             # it may be an unrecorded deposit, or simply money kept in the account.
             event(db, "reconcile_cash", f"Account holds ${physical - ledger:,.2f} more cash than NestLeap manages "
                   f"(not used; record new deposits with `trading.sh deposit <amount>`)")
+    set_setting(db, f"account_snapshot_{mode()}", json.dumps({
+        "at": _now().isoformat(), "account": broker.account_id(), "cash": broker.cash_balances(),
+        "positions": {t: [p.shares, p.avg_cost] for t, p in broker.positions().items()},
+    }))
+    set_setting(db, f"reconcile_pending_{mode()}", "0")
     event(db, "reconciled", f"{len(actual)} positions match, no foreign executions; pool "
           f"{settings.trading_currency} {pool_balance(db):,.2f}, proceeds ${proceeds_balance(db):,.2f}")
     return True
+
+
+def last_reconciled(db: Session) -> str | None:
+    snap = json.loads(get_setting(db, f"account_snapshot_{mode()}", "{}"))
+    return snap.get("at")
+
+
+# ── IBKR session ─────────────────────────────────────────────────────────────
+# IB Gateway is logged out unless there's work: an approved week around the market open,
+# open orders, or the check against the account after a trading day. scripts/gateway-watchdog.sh
+# (cron) asks `cli gateway-wanted`, starts the gateway (a fresh login = one IBKR Mobile push on a
+# live account) and stops it when the work is done. So: at most one login per trading week, at a
+# time you know, and none in weeks without trades.
+
+LOGIN_BEFORE_OPEN = timedelta(minutes=30)
+SUBMIT_CUTOFF = timedelta(minutes=30)  # submit stops 30 min before the close (market_open)
+SESSION_AFTER_CLOSE = timedelta(hours=2, minutes=30)  # covers the 19:45 cancel and 22:00 reconcile
+
+
+def trading_window(now: datetime) -> tuple[datetime, datetime, datetime]:
+    """(login from, submit until, session until), naive UTC, for today's NYSE session if its
+    window hasn't ended yet, else the next session's."""
+    import exchange_calendars as xc
+    import pandas as pd
+
+    cal = xc.get_calendar("XNYS")
+    day = pd.Timestamp(now.date())
+    while True:
+        s = cal.date_to_session(day, direction="next")
+        o = cal.session_open(s).tz_convert("UTC").tz_localize(None).to_pydatetime()
+        c = cal.session_close(s).tz_convert("UTC").tz_localize(None).to_pydatetime()
+        if now < c + SESSION_AFTER_CLOSE:
+            return o - LOGIN_BEFORE_OPEN, c - SUBMIT_CUTOFF, c + SESSION_AFTER_CLOSE
+        day = s + pd.Timedelta(days=1)
+
+
+def next_submit_login(now: datetime | None = None) -> datetime:
+    """When an approved run makes NestLeap log in: now inside a submit window, else the next one."""
+    now = now or _now()
+    login_from, submit_until, session_until = trading_window(now)
+    if now >= submit_until:
+        login_from, _, _ = trading_window(session_until)
+    return max(now, login_from)
+
+
+def login_text(when: datetime, now: datetime | None = None) -> str:
+    if when <= (now or _now()) + timedelta(minutes=1):
+        return "within 15 minutes"
+    from zoneinfo import ZoneInfo
+
+    tz = settings.trading_display_tz
+    local = when.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(tz))
+    return f"{local:%a %d %b %H:%M} {tz.split('/')[-1].replace('_', ' ')} time"
+
+
+def gateway_plan(db: Session, now: datetime | None = None) -> dict:
+    """Whether IB Gateway should be logged in now, why, and (if not) when it next will be."""
+    now = now or _now()
+    if settings.trading_broker != "ibkr" or mode() not in ("paper", "live"):
+        return {"wanted": False, "reason": "not trading via IBKR", "next_login": None}
+    until = get_setting(db, "gateway_requested_until")
+    if until and datetime.fromisoformat(until) > now:
+        return {"wanted": True, "reason": f"requested until {until[11:16]} UTC", "next_login": None}
+    on, why = kill_switch(db)
+    if on:
+        return {"wanted": False, "reason": f"trading halted ({why})", "next_login": None}
+    n_open = (db.query(TradingOrder).join(TradingRun, TradingRun.id == TradingOrder.run_id)
+              .filter(TradingRun.mode == mode(), TradingOrder.status.in_(OPEN_STATUSES)).count())
+    run = approved_run(db, now)
+    pending = get_setting(db, f"reconcile_pending_{mode()}") == "1"
+    work = ([f"{n_open} open orders"] if n_open else []) + ([f"run {run.id} approved"] if run else []) \
+        + (["check against IBKR after trading"] if pending else [])
+    if not work:
+        return {"wanted": False, "reason": "nothing to trade", "next_login": None}
+    login_from, submit_until, session_until = trading_window(now)
+    end = session_until if (n_open or pending) else submit_until
+    if login_from <= now < end:
+        return {"wanted": True, "reason": "; ".join(work), "next_login": None}
+    nxt = login_from if now < login_from else trading_window(session_until)[0]
+    return {"wanted": False, "reason": "; ".join(work), "next_login": nxt}
+
+
+def request_session(db: Session, minutes: int) -> str:
+    """Ask for a gateway session outside the schedule (e.g. for `check`); 0 cancels."""
+    if minutes <= 0:
+        set_setting(db, "gateway_requested_until", "")
+        event(db, "session_requested", "IBKR session request cancelled")
+        return "cancelled"
+    until = (_now() + timedelta(minutes=minutes)).isoformat()
+    set_setting(db, "gateway_requested_until", until)
+    event(db, "session_requested", f"IBKR session requested until {until[11:16]} UTC")
+    return until
 
 
 # ── archive (switching brokers within a mode) ────────────────────────────────
@@ -801,7 +944,10 @@ def summary(db: Session) -> dict:
         lines.append(f"Budget ${run.budget_usd or 0:,.0f} · new money drawn {cur} {abs(drawn_for_run(db, run.id)):,.0f}"
                      f" of {run.allowance or 0:,.0f}")
         lines += [_order_line(o) for o in orders] or ["No orders this week"]
-        if run.status == "awaiting_approval":
+        if run.status == "awaiting_approval" and settings.trading_broker == "ibkr":
+            lines.append(f"If approved: IBKR login {login_text(next_submit_login())} (approve the IBKR Mobile "
+                         f"push), orders after the market opens.")
+        elif run.status == "awaiting_approval":
             lines.append("Orders go out from 15:00 UTC on the next trading day after approval.")
     else:
         lines.append("No runs yet")
@@ -809,6 +955,15 @@ def summary(db: Session) -> dict:
         lines.append(f"Last audit {audit.created_at:%Y-%m-%d}: "
                      + ("passed" if audit.passed else f"FAILED ({audit.critical_failures} critical)")
                      + (f", {audit.warnings} warnings" if audit.warnings else ""))
+    plan = gateway_plan(db) if settings.trading_broker == "ibkr" else None
+    if plan:
+        if plan["wanted"]:
+            lines.append(f"IBKR: session now ({plan['reason']})")
+        elif plan["next_login"]:
+            lines.append(f"IBKR: logged out · next login {login_text(plan['next_login'])} ({plan['reason']})")
+        else:
+            checked = last_reconciled(db)
+            lines.append(f"IBKR: logged out ({plan['reason']})" + (f" · last checked {checked[:10]}" if checked else ""))
     for e in problems:
         lines.append(f"Problem {e.created_at:%d %b %H:%M} UTC: {e.kind}: {e.message[:160]}")
     return {
@@ -816,6 +971,8 @@ def summary(db: Session) -> dict:
         "run_id": run.id if run else None, "run_status": run.status if run else None,
         "awaiting_approval": bool(run and run.status == "awaiting_approval"),
         "risk_off": bool(run and run.risk_off),
+        "ibkr_session": {"wanted": plan["wanted"], "reason": plan["reason"],
+                         "next_login": plan["next_login"].isoformat() if plan["next_login"] else None} if plan else None,
         "orders": [{"id": o.id, "side": o.side, "ticker": o.ticker, "quantity": o.quantity,
                     "est_value": round(o.est_value, 2), "status": o.status} for o in orders],
     }

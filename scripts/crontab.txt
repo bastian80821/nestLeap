@@ -10,7 +10,8 @@ LOGS=/var/log
 # Daily market summary
 15 6 * * *    cd $NL && API_URL=https://nestleap.au ./scripts/daily-market-summary.sh >> $LOGS/nestleap-market.log 2>&1
 
-# Catch-up: propose again Monday 13:00 if Sunday's proposal failed (e.g. gateway down).
+# Catch-up: propose again Monday 13:00 if Sunday's proposal failed. (Proposing needs no IBKR
+# login: it works from NestLeap's records, which are checked against IBKR after every trading day.)
 # Idempotent: returns the existing run when Sunday's worked.
 0 13 * * 1          $NL/scripts/trading.sh propose >> $LOGS/nestleap-trading.log 2>&1
 
@@ -20,11 +21,15 @@ LOGS=/var/log
 # Poll fills while the market is open; cancel unfilled orders at 19:45 UTC (before the close all year)
 10,40 15-19 * * 1-5 $NL/scripts/trading.sh sync >> $LOGS/nestleap-trading.log 2>&1
 45 19 * * 1-5       $NL/scripts/trading.sh sync --eod >> $LOGS/nestleap-trading.log 2>&1
-# Reconcile positions, executions and cash against the records (halts trading on any mismatch)
+# Reconcile positions, executions and cash against the records (halts trading on any mismatch),
+# then the week's audit. With IBKR the trading jobs only run while a session is planned (an approved
+# week, open orders, or this check after a trading day); otherwise they print "skipped" and exit 0.
 0 22 * * 1-5        $NL/scripts/trading.sh reconcile >> $LOGS/nestleap-trading.log 2>&1
-# Weekly audit of the week's run (Friday after reconcile) and monthly IBKR statement audit
+# Weekly audit of the week's run (Friday after reconcile; with IBKR it runs after the session's
+# reconcile instead) and monthly IBKR statement audit (Flex web service, no login)
 30 22 * * 5         $NL/scripts/trading.sh audit >> $LOGS/nestleap-trading.log 2>&1
 0 6 2 * *           $NL/scripts/trading.sh audit-statement >> $LOGS/nestleap-trading.log 2>&1
+# IB Gateway session manager: logs in only when there's IBKR work (one 2FA push), logs out after
 */15 * * * *        $NL/scripts/gateway-watchdog.sh >> $LOGS/nestleap-watchdog.log 2>&1
 
 # Daily database backup

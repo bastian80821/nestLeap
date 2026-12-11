@@ -11,6 +11,8 @@ Broker trading commands (run inside the backend container: docker compose exec b
     python -m app.trading.cli adopt-baseline     # once, if the account already held universe stocks
     python -m app.trading.cli check              # verify broker connection (no orders placed)
     python -m app.trading.cli ping               # exit 0 if the broker API answers (gateway watchdog)
+    python -m app.trading.cli gateway-wanted     # "yes <why>" / "no <why>": should IB Gateway be logged in now
+    python -m app.trading.cli session 30         # keep IB Gateway logged in for 30 min (e.g. for check); 0 ends it
     python -m app.trading.cli deposit 5000       # record money you added to the pool (pool currency)
     python -m app.trading.cli archive paper-sim  # file this mode's records under a label (when switching brokers)
     python -m app.trading.cli deposit -1000      # ...or took out
@@ -31,7 +33,11 @@ from ..database import Base, SessionLocal, engine, migrate_columns
 from . import audit as au
 from . import execution as ex
 from . import models  # noqa: F401  (registers tables)
-from .broker import make_broker
+from .broker import BrokerUnavailable, make_broker
+
+# Commands that need IB Gateway logged in. With IBKR they skip cleanly while no session is
+# planned (see execution.gateway_plan): the gateway is only logged in around a trading day.
+NEEDS_SESSION = ("submit", "sync", "reconcile", "audit", "adopt-baseline")
 
 
 def _check(broker) -> int:
@@ -55,9 +61,11 @@ def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("status", "propose", "submit", "reconcile", "adopt-baseline", "check", "ping", "audit-statement"):
+    for name in ("status", "propose", "submit", "reconcile", "adopt-baseline", "check", "ping", "audit-statement",
+                 "gateway-wanted"):
         sub.add_parser(name)
     sub.add_parser("deposit").add_argument("amount", type=float)
+    sub.add_parser("session").add_argument("minutes", type=int)
     sub.add_parser("archive").add_argument("label")
     sub.add_parser("audit").add_argument("--run", type=int, default=None)
     t = sub.add_parser("tax-report")
@@ -102,6 +110,23 @@ def main(argv=None) -> int:
         if args.cmd == "archive":
             print(ex.archive_book(db, args.label))
             return 0
+        if args.cmd == "gateway-wanted":
+            plan = ex.gateway_plan(db)
+            print(f"{'yes' if plan['wanted'] else 'no'} {plan['reason']}")
+            return 0
+        if args.cmd == "session":
+            print(f"IBKR session: {ex.request_session(db, args.minutes)} (the gateway starts within 15 minutes; "
+                  f"approve the IBKR Mobile push)" if args.minutes > 0 else "IBKR session request cancelled")
+            return 0
+        if settings.trading_broker == "ibkr" and args.cmd in NEEDS_SESSION:
+            if args.cmd == "submit":
+                ex.approved_run(db)  # expires a stale approved run even while logged out
+            plan = ex.gateway_plan(db)
+            if not plan["wanted"]:
+                checked = ex.last_reconciled(db)
+                print(f"{args.cmd} skipped: IBKR logged out ({plan['reason']})"
+                      + (f"; last checked against IBKR {checked[:16]} UTC" if checked else ""))
+                return 0
         if args.cmd in ("approve", "reject"):
             run = ex.decide_run(db, args.run_id, approve=args.cmd == "approve", who="cli")
             print(f"run {run.id}: {run.status}")
@@ -128,6 +153,12 @@ def main(argv=None) -> int:
             elif args.cmd == "reconcile":
                 ok = ex.reconcile(db, broker)
                 print("reconciled" if ok else "MISMATCH — kill switch engaged")
+                if ok and broker.name == "ibkr":
+                    # IBKR is only logged in around trading days, so the week's audit (which also
+                    # checks the account) runs here, while the session is still open.
+                    report = au.weekly_audit(db, broker)
+                    if report is not None:
+                        print(f"audit {'passed' if report.passed else 'FAILED'}")
                 return 0 if ok else 2
             elif args.cmd == "adopt-baseline":
                 ex.adopt_baseline(db, broker)
@@ -151,6 +182,12 @@ def main(argv=None) -> int:
                 for c in report.checks:
                     print(f"{'ok ' if c['ok'] else 'XX '}{c['name']:18} {c['detail']}")
                 return 0 if report.passed else 2
+        except BrokerUnavailable as e:
+            # The session is planned but the gateway isn't logged in (yet): usually the login is
+            # waiting for the IBKR Mobile approval. gateway-watchdog.sh handles the login and alerts.
+            ex.event(db, "ibkr_not_logged_in", f"{args.cmd}: {e}", level="warning")
+            print(f"{args.cmd}: IBKR not logged in yet (waiting for the 2FA approval?); will retry")
+            return 0
         finally:
             if hasattr(broker, "close"):
                 broker.close()

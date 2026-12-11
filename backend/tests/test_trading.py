@@ -279,8 +279,67 @@ def test_paper_mode_refuses_live_ibkr_account(env):
     db, broker, *_ = env
     broker.name, broker._account = "ibkr", "U1234567"
     add_round(db, ROUND)
-    assert ex.propose(db, broker, today=ROUND.date()) is None
+    run = ex.propose(db, broker, today=ROUND.date())  # from the records: the account isn't touched yet
+    ex.decide_run(db, run.id, approve=True)
+    assert ex.submit(db, broker, now_utc=monday_open()) == 0  # ...but checked before any order goes out
     assert "non-paper" in ex.kill_switch(db)[1]
+
+
+class _LoggedOut:
+    """An IBKR broker whose gateway is logged out: any call is a test failure."""
+    name = "ibkr"
+
+    def __getattr__(self, item):
+        raise AssertionError(f"propose used broker.{item} while IBKR is logged out")
+
+
+def test_ibkr_propose_works_from_records(env):
+    db, broker, *_ = env
+    week(db, broker, 0)
+    held = {t: p.shares for t, p in broker.positions().items()}
+    assert held
+    add_round(db, ROUND + timedelta(weeks=1))
+    run = ex.propose(db, _LoggedOut(), today=(ROUND + timedelta(weeks=1)).date())
+    assert run is not None and run.inputs["holdings_source"] == "records"
+    assert {t: q for t, (q, _) in run.inputs["holdings"].items()} == pytest.approx(held)
+    assert all(cost > 0 for _, cost in run.inputs["holdings"].values())
+
+
+def test_gateway_logs_in_only_around_a_trading_day(env, monkeypatch):
+    db, broker, *_ = env
+    monkeypatch.setattr(settings, "trading_broker", "ibkr")
+    sunday, monday = datetime(2026, 11, 8, 10), datetime(2026, 11, 9)  # NYSE opens 14:30 UTC in November
+    assert ex.gateway_plan(db, sunday) == {"wanted": False, "reason": "nothing to trade", "next_login": None}
+
+    add_round(db, ROUND)
+    run = ex.propose(db, broker, today=ROUND.date())
+    assert not ex.gateway_plan(db, sunday)["wanted"]  # proposing needs no login
+    with monkeypatch.context() as m:
+        m.setattr(ex, "_now", lambda: sunday)
+        ex.decide_run(db, run.id, approve=True)
+    assert "IBKR login Mon 09 Nov 15:00 Berlin time" in db.query(TradingEvent).filter_by(kind="approved").one().message
+    plan = ex.gateway_plan(db, sunday)
+    assert not plan["wanted"] and plan["next_login"] == monday.replace(hour=14)
+    assert ex.gateway_plan(db, monday.replace(hour=13, minute=50))["wanted"] is False
+    assert ex.gateway_plan(db, monday.replace(hour=14, minute=5))["wanted"] is True
+    late = ex.gateway_plan(db, monday.replace(hour=20, minute=45))  # too late to submit today
+    assert not late["wanted"] and late["next_login"] == datetime(2026, 11, 10, 14)
+
+    ex.submit(db, broker, now_utc=monday_open())
+    ex.sync(db, broker, end_of_day=True)
+    assert ex.gateway_plan(db, monday.replace(hour=22))["wanted"] is True  # the check after trading
+    assert not ex.gateway_plan(db, monday.replace(hour=23, minute=45))["wanted"]  # never at night
+    assert ex.reconcile(db, broker)
+    assert ex.gateway_plan(db, monday.replace(hour=22, minute=5))["reason"] == "nothing to trade"
+    assert ex.last_reconciled(db)
+    assert "IBKR: logged out" in ex.summary(db)["text"]
+
+    ex.request_session(db, 30)
+    assert ex.gateway_plan(db)["wanted"] is True
+    ex.request_session(db, 0)
+    ex.set_kill_switch(db, True, "test")
+    ex.request_session(db, 0)
+    assert ex.gateway_plan(db)["reason"].startswith("trading halted")
 
 
 def test_whole_shares_mode(env, monkeypatch):
