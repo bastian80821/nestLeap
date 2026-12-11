@@ -40,7 +40,7 @@ if [ -z "$answer" ]; then log "backend not answering"; exit 1; fi
 wanted=${answer%% *}; why=${answer#* }
 running=$(gw ps -q --status running ib-gateway 2>/dev/null)
 now=$(date +%s); today=$(date -u +%F)
-read -r a_day a_count a_last a_gaveup < "$STATE.attempts" 2>/dev/null
+[ -f "$STATE.attempts" ] && read -r a_day a_count a_last a_gaveup < "$STATE.attempts"
 [ "${a_day:-}" = "$today" ] || { a_count=0; a_last=0; a_gaveup=0; }
 save() { echo "$today $a_count $a_last $a_gaveup" > "$STATE.attempts"; }
 
