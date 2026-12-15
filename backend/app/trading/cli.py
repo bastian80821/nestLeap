@@ -11,7 +11,8 @@ Broker trading commands (run inside the backend container: docker compose exec b
     python -m app.trading.cli adopt-baseline     # once, if the account already held universe stocks
     python -m app.trading.cli check              # verify broker connection (no orders placed)
     python -m app.trading.cli ping               # exit 0 if the broker API answers (gateway watchdog)
-    python -m app.trading.cli gateway-wanted     # "yes <why>" / "no <why>": should IB Gateway be logged in now
+    python -m app.trading.cli gateway-wanted     # login|keep|no <why>: may log in now / keep a session / not needed
+    python -m app.trading.cli notify --kind K --level L --title T "message"   # push via NOTIFY_URL (for host scripts)
     python -m app.trading.cli session 30         # keep IB Gateway logged in for 30 min (e.g. for check); 0 ends it
     python -m app.trading.cli deposit 5000       # record money you added to the pool (pool currency)
     python -m app.trading.cli archive paper-sim  # file this mode's records under a label (when switching brokers)
@@ -66,6 +67,11 @@ def main(argv=None) -> int:
         sub.add_parser(name)
     sub.add_parser("deposit").add_argument("amount", type=float)
     sub.add_parser("session").add_argument("minutes", type=int)
+    n = sub.add_parser("notify")
+    n.add_argument("--kind", required=True)
+    n.add_argument("--level", default="info", choices=["info", "warning", "error"])
+    n.add_argument("--title", required=True)
+    n.add_argument("message")
     sub.add_parser("archive").add_argument("label")
     sub.add_parser("audit").add_argument("--run", type=int, default=None)
     t = sub.add_parser("tax-report")
@@ -112,8 +118,17 @@ def main(argv=None) -> int:
             return 0
         if args.cmd == "gateway-wanted":
             plan = ex.gateway_plan(db)
-            print(f"{'yes' if plan['wanted'] else 'no'} {plan['reason']}")
+            word = "login" if plan["login"] else "keep" if plan["wanted"] else "no"
+            nxt = f"; next login {ex.login_text(plan['next_login'])}" if plan["next_login"] else ""
+            print(f"{word} {plan['reason']}{nxt}")
             return 0
+        if args.cmd == "notify":
+            from .notify import notify
+
+            if notify(args.title, args.message, args.level, kind=args.kind, mode=settings.trading_mode):
+                return 0
+            print("notification not delivered" + ("" if settings.notify_url else ": NOTIFY_URL is not set"))
+            return 1
         if args.cmd == "session":
             print(f"IBKR session: {ex.request_session(db, args.minutes)} (the gateway starts within 15 minutes; "
                   f"approve the IBKR Mobile push)" if args.minutes > 0 else "IBKR session request cancelled")

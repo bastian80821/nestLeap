@@ -68,7 +68,7 @@ Kinds you'll see:
 | `expired` | approved run not sent within 6 days | forward |
 | `pool_low` | pool money nearly used up | forward (the user deposits and records it) |
 | `kill_switch` | trading halted or resumed | forward, high priority when ON |
-| `login_needed` | NestLeap is logging in to IBKR now (about 30 min before the market opens, the trading day after an approval) | forward **immediately**, high priority: the user approves the IBKR Mobile push that follows within a few minutes. A push without this message first is not from NestLeap |
+| `login_needed` | NestLeap is logging in to IBKR now (in the user's evening login window, 19:00-23:00 Sydney, before the trading day after an approval) | forward **immediately**, high priority: the user approves the IBKR Mobile push that follows within a few minutes. A push without this message first is not from NestLeap |
 | `login_failed` | 3 logins today weren't approved; trading waits for the next trading day | forward, high priority |
 | level `error` (e.g. `order_failed`, `fx_failed`, `sync_failed`, `propose_error`, `submit_error`) | failures | forward, high priority |
 | `fx`, `baseline`, `archived`, audit results | informational | forward or batch into the brief |
@@ -116,10 +116,15 @@ only around a trading day with approved orders (see `docs/HOSTING.md`, "IBKR log
 - On days without trading, `trading.sh reconcile` prints `reconcile skipped: IBKR logged out (...)` and
   exits 0 instead of `reconciled`. Don't alert on a missing `reconciled` line for those days.
 - The watchdog log now says `starting gateway, login attempt N`, `logging in, waiting for the IBKR Mobile
-  approval`, `gateway stopped, IBKR logged out`, `night: not logging in`. The fails file counts failed
+  approval`, `gateway stopped, IBKR logged out`, `outside your login window: not logging in`, and
+  `NOTIFY FAILED (<kind>): ...` if a push couldn't be delivered. The fails file counts failed
   logins today while a session is wanted (0 otherwise).
-- The summary has a new line `IBKR: logged out · next login <time>` or `IBKR: session now (...)`, and a
-  field `ibkr_session` (`wanted`, `reason`, `next_login`).
+- The summary has a new line: `IBKR: logged out · next login <time> Sydney time`, `IBKR: login window
+  now, approve the IBKR Mobile push`, or `IBKR: session for today (...)`. Field `ibkr_session`:
+  `wanted`, `login` (inside the login window now), `reason`, `next_login`.
+- **15 Dec 2026:** logins moved from 30 min before the US open (01:00 Sydney) to the user's evening
+  window, and the watchdog's messages now go through NestLeap's backend container, so they no longer
+  depend on `host.docker.internal` resolving on the host.
 
 **IBKR Flex.** NestLeap's monthly statement audit needs its own Flex query (Activity, XML, sections
 *Trades* with *Order Reference*, and *Cash Transactions*). It can use the same Flex token as yours. That's

@@ -752,20 +752,22 @@ def last_reconciled(db: Session) -> str | None:
 
 
 # ── IBKR session ─────────────────────────────────────────────────────────────
-# IB Gateway is logged out unless there's work: an approved week around the market open,
-# open orders, or the check against the account after a trading day. scripts/gateway-watchdog.sh
-# (cron) asks `cli gateway-wanted`, starts the gateway (a fresh login = one IBKR Mobile push on a
-# live account) and stops it when the work is done. So: at most one login per trading week, at a
-# time you know, and none in weeks without trades.
+# IB Gateway is logged out unless there's work: an approved week, open orders, or the check
+# against the account after a trading day. Every login is an IBKR Mobile push you approve, so
+# logins happen only in YOUR login window (TRADING_LOGIN_WINDOW in TRADING_USER_TZ, default
+# 19:00-23:00 Sydney), the last one before the trading day's open. The session then lasts through
+# the market day: submit, the 19:45 UTC cancel and the 22:00 UTC reconcile, about 10-14 hours, all
+# before IB Gateway's daily restart (23:59 New York). scripts/gateway-watchdog.sh asks
+# `cli gateway-wanted` and starts or stops the gateway. At most one login per trading week, at a
+# time you chose, none in weeks without trades.
 
-LOGIN_BEFORE_OPEN = timedelta(minutes=30)
 SUBMIT_CUTOFF = timedelta(minutes=30)  # submit stops 30 min before the close (market_open)
 SESSION_AFTER_CLOSE = timedelta(hours=2, minutes=30)  # covers the 19:45 cancel and 22:00 reconcile
 
 
 def trading_window(now: datetime) -> tuple[datetime, datetime, datetime]:
-    """(login from, submit until, session until), naive UTC, for today's NYSE session if its
-    window hasn't ended yet, else the next session's."""
+    """(market open, submit until, session until), naive UTC, for today's NYSE session if its
+    session hasn't ended yet, else the next one's."""
     import exchange_calendars as xc
     import pandas as pd
 
@@ -776,40 +778,76 @@ def trading_window(now: datetime) -> tuple[datetime, datetime, datetime]:
         o = cal.session_open(s).tz_convert("UTC").tz_localize(None).to_pydatetime()
         c = cal.session_close(s).tz_convert("UTC").tz_localize(None).to_pydatetime()
         if now < c + SESSION_AFTER_CLOSE:
-            return o - LOGIN_BEFORE_OPEN, c - SUBMIT_CUTOFF, c + SESSION_AFTER_CLOSE
+            return o, c - SUBMIT_CUTOFF, c + SESSION_AFTER_CLOSE
         day = s + pd.Timedelta(days=1)
 
 
+def _user_tz():
+    from zoneinfo import ZoneInfo
+
+    return ZoneInfo(settings.trading_user_tz)
+
+
+def _utc(aware: datetime) -> datetime:
+    return aware.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def login_window(market_open: datetime) -> tuple[datetime, datetime]:
+    """Your last local login window that starts before this market open, as naive UTC."""
+    from datetime import time as dtime
+
+    tz = _user_tz()
+    start_t, end_t = (dtime.fromisoformat(x.strip()) for x in settings.trading_login_window.split("-"))
+    open_local = market_open.replace(tzinfo=timezone.utc).astimezone(tz)
+    for back in range(3):
+        day = open_local.date() - timedelta(days=back)
+        start = datetime.combine(day, start_t, tz)
+        end = datetime.combine(day if end_t > start_t else day + timedelta(days=1), end_t, tz)
+        if start < open_local:
+            return _utc(start), _utc(end)
+    raise ValueError(f"TRADING_LOGIN_WINDOW {settings.trading_login_window!r} is not like 19:00-23:00")
+
+
+def _session(now: datetime, full: bool) -> tuple[datetime, datetime, datetime]:
+    """(login from, login until, keep logged in until) for the next session that work can use.
+    full: the session must last past the close (open orders, the check after trading);
+    otherwise it's only useful until the submit cutoff."""
+    market_open, submit_until, session_until = trading_window(now)
+    end = session_until if full else submit_until
+    if now >= end:  # too late for today's session
+        market_open, submit_until, session_until = trading_window(session_until)
+        end = session_until if full else submit_until
+    w_start, w_end = login_window(market_open)
+    return w_start, min(w_end, end), end
+
+
 def next_submit_login(now: datetime | None = None) -> datetime:
-    """When an approved run makes NestLeap log in: now inside a submit window, else the next one."""
+    """When an approved run makes NestLeap log in: now if inside your login window, else the next one."""
     now = now or _now()
-    login_from, submit_until, session_until = trading_window(now)
-    if now >= submit_until:
-        login_from, _, _ = trading_window(session_until)
-    return max(now, login_from)
+    w_start, login_until, end = _session(now, full=False)
+    return max(now, w_start) if now < login_until else _session(end, full=False)[0]
 
 
 def login_text(when: datetime, now: datetime | None = None) -> str:
     if when <= (now or _now()) + timedelta(minutes=1):
         return "within 15 minutes"
-    from zoneinfo import ZoneInfo
-
-    tz = settings.trading_display_tz
-    local = when.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(tz))
-    return f"{local:%a %d %b %H:%M} {tz.split('/')[-1].replace('_', ' ')} time"
+    local = when.replace(tzinfo=timezone.utc).astimezone(_user_tz())
+    return f"{local:%a %d %b %H:%M} {settings.trading_user_tz.split('/')[-1].replace('_', ' ')} time"
 
 
 def gateway_plan(db: Session, now: datetime | None = None) -> dict:
-    """Whether IB Gateway should be logged in now, why, and (if not) when it next will be."""
+    """wanted: IB Gateway should be logged in now (keep it running). login: it may log in now
+    (inside your login window). next_login: when it next will, if it can't now."""
     now = now or _now()
+    plan = {"wanted": False, "login": False, "reason": "", "next_login": None}
     if settings.trading_broker != "ibkr" or mode() not in ("paper", "live"):
-        return {"wanted": False, "reason": "not trading via IBKR", "next_login": None}
+        return plan | {"reason": "not trading via IBKR"}
     until = get_setting(db, "gateway_requested_until")
     if until and datetime.fromisoformat(until) > now:
-        return {"wanted": True, "reason": f"requested until {until[11:16]} UTC", "next_login": None}
+        return plan | {"wanted": True, "login": True, "reason": f"requested until {until[11:16]} UTC"}
     on, why = kill_switch(db)
     if on:
-        return {"wanted": False, "reason": f"trading halted ({why})", "next_login": None}
+        return plan | {"reason": f"trading halted ({why})"}
     n_open = (db.query(TradingOrder).join(TradingRun, TradingRun.id == TradingOrder.run_id)
               .filter(TradingRun.mode == mode(), TradingOrder.status.in_(OPEN_STATUSES)).count())
     run = approved_run(db, now)
@@ -817,13 +855,14 @@ def gateway_plan(db: Session, now: datetime | None = None) -> dict:
     work = ([f"{n_open} open orders"] if n_open else []) + ([f"run {run.id} approved"] if run else []) \
         + (["check against IBKR after trading"] if pending else [])
     if not work:
-        return {"wanted": False, "reason": "nothing to trade", "next_login": None}
-    login_from, submit_until, session_until = trading_window(now)
-    end = session_until if (n_open or pending) else submit_until
-    if login_from <= now < end:
-        return {"wanted": True, "reason": "; ".join(work), "next_login": None}
-    nxt = login_from if now < login_from else trading_window(session_until)[0]
-    return {"wanted": False, "reason": "; ".join(work), "next_login": nxt}
+        return plan | {"reason": "nothing to trade"}
+    full = bool(n_open or pending)
+    w_start, login_until, end = _session(now, full)
+    plan["reason"] = "; ".join(work)
+    if w_start <= now < end:
+        can = now < login_until
+        return plan | {"wanted": True, "login": can, "next_login": None if can else _session(end, full)[0]}
+    return plan | {"next_login": w_start}
 
 
 def request_session(db: Session, minutes: int) -> str:
@@ -957,8 +996,11 @@ def summary(db: Session) -> dict:
                      + (f", {audit.warnings} warnings" if audit.warnings else ""))
     plan = gateway_plan(db) if settings.trading_broker == "ibkr" else None
     if plan:
-        if plan["wanted"]:
-            lines.append(f"IBKR: session now ({plan['reason']})")
+        if plan["wanted"] and plan["login"]:
+            lines.append(f"IBKR: login window now, approve the IBKR Mobile push ({plan['reason']})")
+        elif plan["wanted"]:
+            lines.append(f"IBKR: session for today ({plan['reason']})"
+                         + (f"; if not logged in, next login {login_text(plan['next_login'])}" if plan["next_login"] else ""))
         elif plan["next_login"]:
             lines.append(f"IBKR: logged out · next login {login_text(plan['next_login'])} ({plan['reason']})")
         else:
@@ -971,7 +1013,7 @@ def summary(db: Session) -> dict:
         "run_id": run.id if run else None, "run_status": run.status if run else None,
         "awaiting_approval": bool(run and run.status == "awaiting_approval"),
         "risk_off": bool(run and run.risk_off),
-        "ibkr_session": {"wanted": plan["wanted"], "reason": plan["reason"],
+        "ibkr_session": {"wanted": plan["wanted"], "login": plan["login"], "reason": plan["reason"],
                          "next_login": plan["next_login"].isoformat() if plan["next_login"] else None} if plan else None,
         "orders": [{"id": o.id, "side": o.side, "ticker": o.ticker, "quantity": o.quantity,
                     "est_value": round(o.est_value, 2), "status": o.status} for o in orders],

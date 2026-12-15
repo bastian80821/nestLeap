@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # IB Gateway session manager (cron, every 15 min; the name is kept for the external monitor).
 #
-# The gateway is OFF unless NestLeap needs IBKR. `cli gateway-wanted` decides: an approved week
-# from 30 min before the market opens, open orders, or the check against the account after a
-# trading day (see execution.gateway_plan). Then this script logs the gateway in, which on a live
-# account sends ONE IBKR Mobile push, announced first via NOTIFY_URL, and stops it again when the
-# work is done. So at most one login per trading week, at a time you know, none in weeks without
-# trades, and none after reboots.
+# The gateway is OFF unless NestLeap needs IBKR. `cli gateway-wanted` decides (see
+# execution.gateway_plan) and answers:
+#   login <why>  there's IBKR work and it's inside your login window (TRADING_LOGIN_WINDOW in
+#                TRADING_USER_TZ, default 19:00-23:00 Sydney) before the trading day: log in
+#   keep <why>   a session for today's work: keep a running gateway, but don't log in now
+#   no <why>     nothing to do: log out
+# A login on a live account sends ONE IBKR Mobile push, announced first (login_needed). The
+# session then lasts through the trading day and ends after the 22:00 UTC reconcile. So at most
+# one login per trading week, in your evening, none in weeks without trades, none after reboots.
 #
 # Limits: a missed push is not retried by the gateway itself (TWOFA_TIMEOUT_ACTION=exit). This
-# script tries again after 30 minutes, at most 3 logins a day, and never 21:00-06:00 UTC
-# unless you asked for a session yourself (`trading.sh session <minutes>`).
+# script tries again after 30 minutes, at most 3 logins a day, only inside the login window
+# (or any time with `trading.sh session <minutes>`).
 #
 # /var/tmp/nestleap-gateway-watchdog.fails (read by the external monitor): failed login
 # attempts today while a session is wanted; 0 when the gateway answers or isn't needed.
@@ -23,28 +26,27 @@ LOGIN_GRACE=1200    # a started gateway gets this long to log in (2FA approval) 
 
 grep -q '^TRADING_BROKER=ibkr' .env 2>/dev/null || exit 0
 log() { echo "[$(date -u +%FT%TZ)] $*"; }
-notify_url=$(grep '^NOTIFY_URL=' .env | cut -d= -f2-)
-notify_token=$(grep '^NOTIFY_TOKEN=' .env | cut -d= -f2-)
-mode=$(grep '^TRADING_MODE=' .env | cut -d= -f2-)
-send() {  # kind level title message
-  [ -n "$notify_url" ] || return 0
-  local h=(-H "Title: NestLeap: $3" -H "X-NestLeap-Kind: $1" -H "X-NestLeap-Level: $2" -H "X-NestLeap-Mode: ${mode:-live}")
-  [ "$2" = error ] && h+=(-H "Priority: high")
-  [ -n "$notify_token" ] && h+=(-H "Authorization: Bearer $notify_token")
-  curl -fsS -m 10 "${h[@]}" -d "$4" "$notify_url" >/dev/null || true
+send() {  # kind level title message. Sent by the backend container, where NOTIFY_URL (e.g.
+          # host.docker.internal) resolves; a failed delivery is logged, never silent.
+  local out
+  if ! out=$(docker compose exec -T backend python -m app.trading.cli notify --kind "$1" --level "$2" \
+             --title "$3" "$4" 2>&1); then
+    log "NOTIFY FAILED ($1): $(echo "$out" | grep -E "failed|not delivered|Error" | tail -1)"
+    return 1
+  fi
 }
 gw() { docker compose --profile ibkr "$@"; }
 
 answer=$(docker compose exec -T backend python -m app.trading.cli gateway-wanted 2>/dev/null | tail -1)
 if [ -z "$answer" ]; then log "backend not answering"; exit 1; fi
-wanted=${answer%% *}; why=${answer#* }
+word=${answer%% *}; why=${answer#* }
 running=$(gw ps -q --status running ib-gateway 2>/dev/null)
 now=$(date +%s); today=$(date -u +%F)
 [ -f "$STATE.attempts" ] && read -r a_day a_count a_last a_gaveup < "$STATE.attempts"
 [ "${a_day:-}" = "$today" ] || { a_count=0; a_last=0; a_gaveup=0; }
 save() { echo "$today $a_count $a_last $a_gaveup" > "$STATE.attempts"; }
 
-if [ "$wanted" != yes ]; then
+if [ "$word" != login ] && [ "$word" != keep ]; then
   echo 0 > "$STATE.fails"
   if [ -n "$running" ]; then
     gw stop ib-gateway >/dev/null 2>&1
@@ -71,15 +73,14 @@ fi
 
 # A session is wanted and the gateway isn't logged in.
 echo "$a_count" > "$STATE.fails"
-hour=$((10#$(date -u +%H)))
-if [[ "$why" != requested* ]] && { [ $hour -lt 6 ] || [ $hour -ge 21 ]; }; then
-  log "night: not logging in ($why)"
+if [ "$word" != login ]; then
+  log "outside your login window: not logging in ($why)"
   exit 0
 fi
 if [ "$a_count" -ge $MAX_ATTEMPTS ]; then
   if [ "$a_gaveup" != 1 ]; then
     a_gaveup=1; save
-    send login_failed error "IBKR login failed" "IBKR login failed $MAX_ATTEMPTS times today (push not approved?). Trading waits: NestLeap tries again on the next trading day. To log in now: ./scripts/trading.sh session 60, then approve the IBKR Mobile push."
+    send login_failed error "IBKR login failed" "IBKR login failed $MAX_ATTEMPTS times today (push not approved?). Trading waits for your next login window. To log in now: ./scripts/trading.sh session 60, then approve the IBKR Mobile push."
     log "gave up for today after $MAX_ATTEMPTS login attempts ($why)"
   fi
   exit 1

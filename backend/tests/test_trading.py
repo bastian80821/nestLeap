@@ -305,11 +305,15 @@ def test_ibkr_propose_works_from_records(env):
     assert all(cost > 0 for _, cost in run.inputs["holdings"].values())
 
 
-def test_gateway_logs_in_only_around_a_trading_day(env, monkeypatch):
+def test_gateway_logs_in_only_in_your_evening(env, monkeypatch):
     db, broker, *_ = env
     monkeypatch.setattr(settings, "trading_broker", "ibkr")
-    sunday, monday = datetime(2026, 11, 8, 10), datetime(2026, 11, 9)  # NYSE opens 14:30 UTC in November
-    assert ex.gateway_plan(db, sunday) == {"wanted": False, "reason": "nothing to trade", "next_login": None}
+    monkeypatch.setattr(settings, "trading_user_tz", "Australia/Sydney")
+    monkeypatch.setattr(settings, "trading_login_window", "19:00-23:00")
+    # NYSE opens Mon 9 Nov 14:30 UTC = Tue 01:30 Sydney; the login window before it is
+    # Mon 19:00-23:00 Sydney = 08:00-12:00 UTC.
+    sunday, monday = datetime(2026, 11, 8, 10), datetime(2026, 11, 9)
+    assert ex.gateway_plan(db, sunday)["reason"] == "nothing to trade"
 
     add_round(db, ROUND)
     run = ex.propose(db, broker, today=ROUND.date())
@@ -317,29 +321,40 @@ def test_gateway_logs_in_only_around_a_trading_day(env, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(ex, "_now", lambda: sunday)
         ex.decide_run(db, run.id, approve=True)
-    assert "IBKR login Mon 09 Nov 15:00 Berlin time" in db.query(TradingEvent).filter_by(kind="approved").one().message
-    plan = ex.gateway_plan(db, sunday)
-    assert not plan["wanted"] and plan["next_login"] == monday.replace(hour=14)
-    assert ex.gateway_plan(db, monday.replace(hour=13, minute=50))["wanted"] is False
-    assert ex.gateway_plan(db, monday.replace(hour=14, minute=5))["wanted"] is True
+    assert "IBKR login Mon 09 Nov 19:00 Sydney time" in db.query(TradingEvent).filter_by(kind="approved").one().message
+    assert ex.gateway_plan(db, sunday)["next_login"] == monday.replace(hour=8)
+    assert not ex.gateway_plan(db, monday.replace(hour=7, minute=50))["wanted"]
+    p = ex.gateway_plan(db, monday.replace(hour=8, minute=5))
+    assert p["wanted"] and p["login"]
+    p = ex.gateway_plan(db, monday.replace(hour=13))  # Sydney night: keep a session, but no new login
+    assert p["wanted"] and not p["login"] and p["next_login"] == datetime(2026, 11, 10, 8)
     late = ex.gateway_plan(db, monday.replace(hour=20, minute=45))  # too late to submit today
-    assert not late["wanted"] and late["next_login"] == datetime(2026, 11, 10, 14)
+    assert not late["wanted"] and late["next_login"] == datetime(2026, 11, 10, 8)
 
     ex.submit(db, broker, now_utc=monday_open())
     ex.sync(db, broker, end_of_day=True)
-    assert ex.gateway_plan(db, monday.replace(hour=22))["wanted"] is True  # the check after trading
-    assert not ex.gateway_plan(db, monday.replace(hour=23, minute=45))["wanted"]  # never at night
+    p = ex.gateway_plan(db, monday.replace(hour=22))  # the check after trading, same session
+    assert p["wanted"] and not p["login"]
+    assert not ex.gateway_plan(db, monday.replace(hour=23, minute=45))["wanted"]
     assert ex.reconcile(db, broker)
     assert ex.gateway_plan(db, monday.replace(hour=22, minute=5))["reason"] == "nothing to trade"
     assert ex.last_reconciled(db)
     assert "IBKR: logged out" in ex.summary(db)["text"]
 
     ex.request_session(db, 30)
-    assert ex.gateway_plan(db)["wanted"] is True
+    assert ex.gateway_plan(db)["login"] is True
     ex.request_session(db, 0)
     ex.set_kill_switch(db, True, "test")
-    ex.request_session(db, 0)
     assert ex.gateway_plan(db)["reason"].startswith("trading halted")
+
+
+def test_login_window_follows_the_users_zone(monkeypatch):
+    monkeypatch.setattr(settings, "trading_user_tz", "Europe/Berlin")
+    monkeypatch.setattr(settings, "trading_login_window", "19:00-23:00")
+    # Berlin evening before a 14:30 UTC open is the previous day, 18:00-22:00 UTC
+    assert ex.login_window(datetime(2026, 11, 10, 14, 30)) == (datetime(2026, 11, 9, 18), datetime(2026, 11, 9, 22))
+    monkeypatch.setattr(settings, "trading_login_window", "15:00-17:00")  # a window around the open
+    assert ex.login_window(datetime(2026, 11, 10, 14, 30)) == (datetime(2026, 11, 10, 14), datetime(2026, 11, 10, 16))
 
 
 def test_whole_shares_mode(env, monkeypatch):

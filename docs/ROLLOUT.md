@@ -136,9 +136,10 @@ pass; the gateway stays logged in across its nightly restart.
 ## Stage 2 — live, manual approval
 
 You: fund the live account with EUR 5,000 and set up IBKR Mobile for two-factor login. The gateway
-logs in only in weeks with approved orders, about 30 minutes before the market opens on the next trading
-day (announced via NOTIFY_URL): approve that one push. If you miss it, it tries twice more, 30 minutes apart,
-then waits for the next trading day.
+logs in only in weeks with approved orders, in your evening login window before the next trading day
+(`TRADING_LOGIN_WINDOW` in `TRADING_USER_TZ`, default 19:00-23:00 Sydney; announced via NOTIFY_URL):
+approve that one push. If you miss it, it tries twice more, 30 minutes apart, then waits for the next
+window.
 Create the Flex query/token for the live account.
 
 `.env`: `TRADING_MODE=live`, live `IB_USERNAME`/`IB_PASSWORD`, `IB_GATEWAY_MODE=live`, `IB_PORT=4003`,

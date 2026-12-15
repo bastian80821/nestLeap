@@ -15,11 +15,12 @@ logger = logging.getLogger(__name__)
 
 
 def notify(title: str, message: str, level: str = "info", kind: str | None = None,
-           details: dict | None = None, mode: str | None = None) -> None:
+           details: dict | None = None, mode: str | None = None) -> bool:
+    """True if the receiver accepted it; False if it failed or NOTIFY_URL is unset."""
     log = logger.error if level == "error" else logger.warning if level == "warning" else logger.info
     log(f"[notify] {title}: {message}")
     if not settings.notify_url:
-        return
+        return False
     headers = {
         "Title": f"NestLeap: {title}",
         "Priority": "high" if level == "error" else "default",
@@ -34,6 +35,11 @@ def notify(title: str, message: str, level: str = "info", kind: str | None = Non
     if settings.notify_token:
         headers["Authorization"] = f"Bearer {settings.notify_token}"
     try:
-        httpx.post(settings.notify_url, content=message.encode(), headers=headers, timeout=10)
+        r = httpx.post(settings.notify_url, content=message.encode(), headers=headers, timeout=10)
+        if r.status_code >= 400:
+            logger.warning(f"Notification failed: HTTP {r.status_code}")
+            return False
+        return True
     except Exception as e:  # never let a notification failure break trading logic
         logger.warning(f"Notification failed: {e}")
+        return False

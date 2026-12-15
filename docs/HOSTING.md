@@ -67,15 +67,22 @@ live account each login is an IBKR Mobile push, so the gateway never starts by i
 no restart policy, `deploy.sh` doesn't start it, and a missed push isn't retried by the gateway
 (`TWOFA_TIMEOUT_ACTION=exit`, `RELOGIN_AFTER_TWOFA_TIMEOUT=no`).
 
-`scripts/gateway-watchdog.sh` (cron, every 15 min) asks the backend (`trading.sh gateway-wanted`)
-and starts or stops the gateway:
-- **Logged in:** from 30 min before the NYSE open on the first trading day after you approve a
-  week, while orders are open, and for the check against the account after the trading day
-  (19:45 UTC cancel, 22:00 UTC reconcile and audit). Then it logs out.
+`scripts/gateway-watchdog.sh` (cron, every 15 min) asks the backend (`trading.sh gateway-wanted`:
+`login`, `keep` or `no`, with the reason) and starts or stops the gateway:
+- **Logs in:** only inside your login window, `TRADING_LOGIN_WINDOW` (local hours, default
+  `19:00-23:00`) in `TRADING_USER_TZ` (default `Australia/Sydney`): the last window before the
+  first trading day after you approve a week. For Sydney that's the evening before the US open
+  (08:00-12:00 UTC). Times in messages are shown in that zone.
+- **Stays logged in** through that trading day: submit, the 19:45 UTC cancel, the 22:00 UTC
+  reconcile and audit (about 10-14 h, before IB Gateway's daily restart at 23:59 New York). Then
+  it logs out.
 - **Not logged in:** proposing (it works from NestLeap's own records, checked against IBKR at the
   end of every session), weeks without approved orders, nights, weekends, after reboots.
 - Each login is announced first (`login_needed` via `NOTIFY_URL`). If the push isn't approved,
-  it tries again after 30 min, at most 3 times a day, never 21:00-06:00 UTC, then sends `login_failed`.
+  it tries again after 30 min, at most 3 times a day, only inside the window, then sends
+  `login_failed` and waits for the next window. The script sends its messages through the
+  backend container (`trading.sh notify`), where `NOTIFY_URL` resolves, and logs
+  `NOTIFY FAILED` if one isn't delivered.
 - For a manual check: `./scripts/trading.sh session 30` (logs in within 15 min, any time of day),
   then `./scripts/trading.sh check`; `session 0` ends it early.
 
